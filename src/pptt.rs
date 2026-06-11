@@ -11,7 +11,7 @@ use zerocopy::{
     Immutable, IntoBytes,
 };
 
-use crate::{aml_as_bytes, u8sum, Aml, AmlSink, Checksum, TableHeader};
+use crate::{u8sum, Aml, AmlSink, Checksum, TableHeader};
 
 type U16 = byteorder::U16<LE>;
 type U32 = byteorder::U32<LE>;
@@ -45,19 +45,39 @@ impl PPTT {
         ProcessorHandle(old_offset)
     }
 
-    pub fn add_cache(&mut self, node: CacheNode) -> CacheHandle {
+    /// Append a Cache Type Structure. The number of bytes emitted depends on
+    /// the table revision the PPTT was created with (see `cache_node_len`); the
+    /// caller is responsible for building a node consistent with that revision
+    /// (e.g. only setting an id on a revision 3 table).
+    pub fn add_cache(&mut self, mut node: CacheNode) -> CacheHandle {
+        let len = self.cache_node_len();
+        node.length = len as u8;
         let old_offset = self.handle_offset;
-        self.handle_offset += CacheNode::len() as u32;
-        self.update_header(node.u8sum(), CacheNode::len() as u32);
+        self.handle_offset += len as u32;
+        self.update_header(node.u8sum(), len as u32);
         self.structures.push(Box::new(node));
         CacheHandle(old_offset)
     }
 
-    pub fn new(oem_id: [u8; 6], oem_table_id: [u8; 8], oem_revision: u32) -> Self {
+    /// The size of a Cache Type Structure depends on the PPTT revision:
+    /// revision 3 (ACPI 6.4+) appends a 4-byte Cache ID field that revision 2
+    /// (ACPI 6.3) does not have.
+    fn cache_node_len(&self) -> usize {
+        if self.header.revision >= 3 {
+            CacheNode::len()
+        } else {
+            CacheNode::len() - core::mem::size_of::<U32>()
+        }
+    }
+
+    /// Create a new PPTT with the given table `revision`. Revision 2 emits
+    /// ACPI 6.3 (24-byte) Cache Type Structures while revision 3 emits ACPI
+    /// 6.4+ (28-byte) Cache Type Structures that carry a Cache ID field.
+    pub fn new(revision: u8, oem_id: [u8; 6], oem_table_id: [u8; 8], oem_revision: u32) -> Self {
         let header = TableHeader {
             signature: *b"PPTT",
             length: (TableHeader::len() as u32).into(),
-            revision: 3,
+            revision,
             checksum: 0,
             oem_id,
             oem_table_id,
@@ -323,7 +343,14 @@ impl CacheNode {
     }
 }
 
-aml_as_bytes!(CacheNode);
+impl Aml for CacheNode {
+    fn to_aml_bytes(&self, sink: &mut dyn AmlSink) {
+        // `length` is set by PPTT::add_cache to 28 for revision 3 (the Cache
+        // ID field is the trailing 4 bytes) or 24 for revision 2 (which omits
+        // it). Emit only that many bytes.
+        sink.vec(&self.as_bytes()[..self.length as usize]);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -331,7 +358,7 @@ mod tests {
 
     #[test]
     fn test_pptt() {
-        let mut pptt = PPTT::new([0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], 0);
+        let mut pptt = PPTT::new(3, [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], 0);
 
         let llc = CacheNodeBuilder::default()
             .id(0x1000)
@@ -377,5 +404,39 @@ mod tests {
         let sum = bytes.iter().fold(0u8, |acc, x| acc.wrapping_add(*x));
         assert_eq!(sum, 0);
         assert_eq!(size, bytes.len());
+    }
+
+    #[test]
+    fn test_pptt_revision2() {
+        // Revision 2 (ACPI 6.3) Cache Type Structures are 24 bytes: they have
+        // no Cache ID field.
+        let mut pptt = PPTT::new(2, [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], 0);
+
+        let cache = CacheNodeBuilder::default()
+            .sets(64)
+            .size(32 * 1024)
+            .cache_type(CacheType::Data)
+            .line_size(64)
+            .to_node();
+        let cache_handle = pptt.add_cache(cache);
+
+        let cpu = ProcessorNode::new(None, 0)
+            .physical()
+            .identical()
+            .add_cache(&cache_handle);
+        pptt.add_processor(cpu);
+
+        let mut bytes = Vec::new();
+        pptt.to_aml_bytes(&mut bytes);
+
+        // Header revision is 2.
+        assert_eq!(bytes[8], 2);
+        // The cache structure (right after the header) is 24 bytes long.
+        assert_eq!(bytes[TableHeader::len()], NodeType::Cache as u8);
+        assert_eq!(bytes[TableHeader::len() + 1], 24);
+        // Header + 24-byte cache + (20-byte node + one 4-byte resource).
+        assert_eq!(bytes.len(), TableHeader::len() + 24 + 24);
+        let sum = bytes.iter().fold(0u8, |acc, x| acc.wrapping_add(*x));
+        assert_eq!(sum, 0);
     }
 }
